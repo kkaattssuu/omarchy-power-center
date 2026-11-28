@@ -21,7 +21,7 @@ Panel {
   property int profileIndex: 0
   property bool cursorActive: false
   // The bundled controller retains the original Eco plugin's state directory.
-  readonly property string ecoCtl: Quickshell.env("HOME") + "/.config/omarchy/plugins/osean.power-center/bin/eco-ctl"
+  readonly property string ecoCtl: decodeURIComponent(String(Qt.resolvedUrl("bin/eco-ctl")).replace(/^file:\/\//, ""))
   property bool ecoActive: false
   property bool ecoExpanded: false
   property var ecoSettings: ({})
@@ -30,23 +30,21 @@ Panel {
   // drop-in; it only ever accepts status/on/ai/off.
   readonly property string cpuBoostCtl: "/usr/local/bin/osean-cpu-boost"
   property bool boostAvailable: false
-  property bool boostActive: false
   property string boostLevel: ""
   property string boostRestriction: "unknown"
-  readonly property bool canBoost: boostAvailable && !discharging
-    && (boostRestriction === "" || boostRestriction === "lap-detected")
-  property bool boostBusy: false
+  readonly property bool canBoost: boostAvailable && !UPower.onBattery && boostRestriction === ""
   property string queuedMode: ""
   property string requestedMode: ""
+  property string actionError: ""
   readonly property bool changingMode: modeProc.running || queuedMode !== ""
 
   function requestMode(mode) {
     if ((mode === "ai" || mode === "boost") && !canBoost) return
+    actionError = ""
     requestedMode = mode
     queuedMode = mode
     ecoProc.running = false
     profilesProc.running = false
-    boostStatusProc.running = false
     dispatchMode()
   }
 
@@ -86,7 +84,6 @@ Panel {
     onLoaded: root.loadThemePalette(text())
     onLoadFailed: root.loadThemePalette("")
   }
-  property string pendingProfile: ""
   readonly property var choices: {
     var result = []
     for (var i = 0; i < profiles.length; i++) {
@@ -139,14 +136,6 @@ Panel {
     requestMode((changingMode ? requestedMode === "eco" : ecoActive) ? "eco-off" : "eco")
   }
 
-  function runEcoToggle(force) {
-    if (ecoActionProc.running) return
-    ecoActionProc.command = [root.ecoCtl, "toggle", force]
-    ecoActionProc.running = true
-  }
-
-  // Leaving Eco restores the profile it changed, so apply the profile the
-  // user actually asked for afterwards. setProfile() is already guarded.
   function chooseProfile(profile) {
     if (profile) requestMode(String(profile))
   }
@@ -166,28 +155,12 @@ Panel {
       var state = JSON.parse(raw)
       if (state.error) throw new Error(String(state.error))
       root.boostAvailable = state.available === true
-      root.boostActive = state.enhanced === true
       root.boostLevel = String(state.level || (state.enhanced ? "boost" : ""))
       root.boostRestriction = state.degraded === null || state.degraded === undefined ? "unknown" : String(state.degraded)
     } catch (e) {
       root.boostAvailable = false
-      root.boostActive = false
       root.boostLevel = ""
       root.boostRestriction = "unknown"
-    }
-  }
-
-  function setBoost(on) {
-    if (on && root.discharging) return
-    requestMode(on ? "boost" : "boost-off")
-  }
-
-  // The extra wattage only survives on the performance profile. Eco forces
-  // power-saver, and any profile switch rewrites the SMU limits, so drop the
-  // boost instead of leaving a stale toggle lit.
-  function reconcileBoost() {
-    if (root.boostActive && (root.ecoActive || root.activeProfile !== "performance")) {
-      root.setBoost(false)
     }
   }
 
@@ -328,12 +301,6 @@ Panel {
     }
   }
 
-  function setProfile(profile) {
-    if (!profile || actionProc.running) return
-    actionProc.command = ["omarchy-powerprofiles-set", root.discharging ? "battery" : "ac", profile]
-    actionProc.running = true
-  }
-
   function togglePercentage() {
     root.settings = Object.assign({}, root.settings, { showPercentage: !root.showPercentage })
     if (root.bar && root.bar.shell) root.bar.shell.updateEntryInline(root.moduleName, root.settings)
@@ -362,7 +329,6 @@ Panel {
       }
 
       refresh()
-      if (!boostStatusProc.running) boostStatusProc.running = true
       var idx = choices.indexOf(ecoActive ? "eco" : activeProfile)
       profileIndex = idx >= 0 ? idx : 0
       cursorActive = false
@@ -405,31 +371,18 @@ Panel {
   }
 
   Process {
-    id: actionProc
-    onExited: root.refresh()
-  }
-
-  Process {
     id: ecoProc
-    command: [root.ecoCtl, "get"]
+    command: [root.ecoCtl, "settings"]
     stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.updateEcoState(text) }
-  }
-
-  Process {
-    id: ecoActionProc
-    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.updateEcoState(text) }
-    onExited: function(exitCode) {
-      var next = root.pendingProfile
-      root.pendingProfile = ""
-      if (exitCode === 0 && next !== "") root.setProfile(next)
-      else root.refresh()
-    }
   }
 
   Process {
     id: modeProc
     onExited: function(exitCode) {
-      if (exitCode !== 0) Quickshell.execDetached(["notify-send", "Power Center", "The power change failed. Check the current mode before retrying."])
+      if (exitCode !== 0) {
+        root.actionError = strings.t("mode.failed")
+        if (!root.opened) Quickshell.execDetached(["notify-send", "Power Center", root.actionError])
+      }
       // Process.running may still be true during onExited. Defer both the
       // next queued action and the state refresh until it has settled.
       Qt.callLater(function() {
@@ -444,7 +397,10 @@ Panel {
 
   Process {
     id: ecoConfigProc
-    onExited: root.refresh()
+    onExited: function(code) {
+      if (code !== 0) root.actionError = strings.t("settings.failed")
+      root.refresh()
+    }
   }
 
   Process {
@@ -457,17 +413,9 @@ Panel {
     }
   }
 
-  Process {
-    id: boostProc
-    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.updateBoostState(text) }
-    onExited: {
-      root.boostBusy = false
-      root.refresh()
-    }
-  }
-
   function setEcoConfig(key, value) {
     if (ecoConfigProc.running) return
+    actionError = ""
     ecoConfigProc.command = [root.ecoCtl, "set-config", key, String(value)]
     ecoConfigProc.running = true
   }
@@ -524,7 +472,7 @@ Panel {
     text: root.batteryIcon()
     labelText: root.showPercentage && !vertical ? Commons.I18n.formatNumber(Math.round(root.batteryFraction * 100)) + "%" : ""
     slotSize: Style.bar.iconSlot * (root.showPercentage && !vertical ? 2 : 1)
-    tooltipText: ""
+    tooltipText: root.batteryPresent ? root.modeLabel() + " · " + Commons.I18n.formatNumber(Math.round(root.batteryFraction * 100)) + "%" : ""
     onPressed: function(b) {
       if (!root.batteryPresent) return
       if (b === Qt.RightButton) root.togglePercentage()
@@ -855,9 +803,7 @@ Panel {
                         root.profileIndex = root.choices.indexOf("boost")
                       }
                     }
-                    readonly property bool canBoost: root.boostAvailable
-                      && !root.discharging
-                      && (root.boostRestriction === "" || root.boostRestriction === "lap-detected")
+                    readonly property bool canBoost: root.canBoost || active
                     width: (perfRow.width - perfRow.spacing) / 2
                     height: perfRow.height
                     iconText: "󱐋"
@@ -874,7 +820,7 @@ Panel {
                     color: active
                       ? root.modeFill(root.performanceColor)
                       : (canBoost && hot ? Style.hoverFillFor(foreground, accent) : "transparent")
-                    tooltipText: root.boostRestriction !== "" && root.boostRestriction !== "lap-detected"
+                    tooltipText: root.boostAvailable && root.boostRestriction !== ""
                       ? strings.t("profile.boost.restricted")
                       : !canBoost ? strings.t("profile.boost.locked")
                       : (root.boostLevel === "boost" ? strings.t("profile.boost.on") : strings.t("profile.boost.tooltip"))
@@ -922,13 +868,12 @@ Panel {
 
           Button {
             width: parent.width
-            text: "AI Boost"
+            text: strings.t("profile.ai")
             fontFamily: root.bar.fontFamily
             foreground: active ? root.performanceColor : root.bar.foreground
             bordered: true
             active: root.changingMode ? root.requestedMode === "ai" : root.boostLevel === "ai"
-            readonly property bool canBoost: root.boostAvailable && !root.discharging
-              && (root.boostRestriction === "" || root.boostRestriction === "lap-detected")
+            readonly property bool canBoost: root.canBoost || active
             opacity: canBoost ? 1 : 0.4
             color: active ? root.modeFill(root.performanceColor) : (canBoost && hot ? Style.hoverFillFor(foreground, accent) : "transparent")
             tooltipText: "Request 40 W sustained / 42 W burst on AC. May increase heat; firmware can limit performance."
@@ -945,8 +890,19 @@ Panel {
           }
 
           Text {
+            visible: root.actionError !== ""
             width: parent.width
-            visible: root.boostRestriction !== "" && root.boostRestriction !== "lap-detected"
+            text: root.actionError
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            color: Commons.Color.urgent
+            font.family: root.bar.fontFamily
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          Text {
+            width: parent.width
+            visible: root.boostAvailable && root.boostRestriction !== ""
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
             color: root.bar.foreground
@@ -994,7 +950,7 @@ Panel {
                 checked: root.ecoSettings[modelData.state] === true
                 foreground: root.bar.foreground
                 fontFamily: root.bar.fontFamily
-                enabled: !root.ecoActive && !ecoConfigProc.running
+                enabled: root.ecoSettings[modelData.state] !== undefined && !root.ecoActive && !root.changingMode && !ecoConfigProc.running
                 opacity: enabled ? 1 : 0.5
                 onClicked: root.setEcoConfig(modelData.key, !checked)
               }

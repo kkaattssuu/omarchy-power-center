@@ -6,7 +6,7 @@ import Quickshell.Services.UPower
 /*
   Power + Eco — EcoService.qml
   Background AC/battery detection service.
-  Checks for missed AC transitions every 30 seconds;
+  Checks for missed AC transitions every five seconds;
   reacts immediately to UPower's onBatteryChanged signal.
 */
 
@@ -28,11 +28,11 @@ Item {
 
   Process {
     id: pollProc
-    command: [Quickshell.env("HOME") + "/.config/omarchy/plugins/osean.power-center/bin/eco-ctl", "poll"]
+    command: [decodeURIComponent(String(Qt.resolvedUrl("bin/eco-ctl")).replace(/^file:\/\//, "")), "poll"]
     onExited: {
       if (root.pendingPoll) {
         root.pendingPoll = false
-        root.runPoll()
+        Qt.callLater(root.runPoll)
       }
     }
   }

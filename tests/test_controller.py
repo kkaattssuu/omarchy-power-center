@@ -20,6 +20,7 @@ class ControllerTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         state = Path(self.directory.name)
         for name, value in {"STATE_DIR": state, "CONFIG_FILE": state / "config.json",
+                            "BOOST_STATE": state / "boost.json",
                             "SNAPSHOT_FILE": state / "snapshot.json"}.items():
             mock = patch.object(ctl, name, value)
             mock.start()
@@ -29,8 +30,8 @@ class ControllerTests(unittest.TestCase):
         for profile in ("performance", "balanced", "power-saver"):
             with self.subTest(profile=profile), \
                     patch.object(ctl, "run", return_value=profile) as run, \
-                    patch.object(ctl, "get_glass_state", return_value={}), \
-                    patch.object(ctl, "hypr_get", return_value={"bool": False}), \
+                    patch.object(ctl, "hypr_get", return_value={"bool": False, "float": 0.85}), \
+                    patch.object(ctl.subprocess, "run") as execute, \
                     patch.object(ctl, "hypr_eval"), \
                     patch.object(ctl, "get_brightness_raw", return_value=50), \
                     patch.object(ctl, "get_brightness_max", return_value=100), \
@@ -41,7 +42,7 @@ class ControllerTests(unittest.TestCase):
                 ctl._eco_on(config)
                 self.assertEqual(ctl.load_snapshot()["powerProfile"], profile)
                 ctl._eco_off(config)
-                self.assertEqual(run.call_args.args[0], ["powerprofilesctl", "set", profile])
+                self.assertEqual(execute.call_args.args[0], ["powerprofilesctl", "set", profile])
                 self.assertFalse(ctl.load_config()["active"])
 
     def test_failed_atomic_write_preserves_previous_settings(self):
@@ -68,9 +69,20 @@ class ControllerTests(unittest.TestCase):
             enable.assert_called_once()
         ctl.save_config({"auto_switch_battery": True, "_last_ac": False, "active": True})
         with patch.object(ctl, "run"), patch.object(ctl, "is_ac_online", return_value=True), \
-                patch.object(ctl, "_eco_off") as disable:
+                patch.object(ctl, "_eco_off") as disable, patch.object(ctl.subprocess, "run"):
             ctl.cmd_poll()
             disable.assert_called_once()
+
+    def test_eco_does_not_brighten_a_dim_display(self):
+        cfg = dict(ctl.DEFAULT_CONFIG, adjust_blur=False, adjust_animations=False,
+                   adjust_opacity=False, adjust_powerprofile=False)
+        with patch.object(ctl, "get_brightness_raw", return_value=9), \
+                patch.object(ctl, "get_brightness_max", return_value=100), \
+                patch.object(ctl, "notify"), patch.object(ctl, "cmd_get"), \
+                patch.object(ctl.subprocess, "run") as execute:
+            ctl._eco_on(cfg)
+            ctl._eco_off(cfg)
+            execute.assert_not_called()
 
     def test_holding_battery_status_fallback(self):
         supply = Path(self.directory.name) / "supplies"
@@ -82,6 +94,16 @@ class ControllerTests(unittest.TestCase):
             telemetry = ctl.compute_battery_telemetry()
             self.assertEqual(telemetry["rate_watts"], 0)
             self.assertEqual(telemetry["time"], "")
+
+    def test_interrupted_restore_keeps_active_snapshot_for_retry(self):
+        cfg = dict(ctl.DEFAULT_CONFIG, active=True)
+        ctl.save_config(cfg)
+        ctl.save_snapshot({"visual": {}, "powerProfile": "balanced"})
+        with patch.object(ctl.subprocess, "run", side_effect=OSError("profile daemon unavailable")):
+            with self.assertRaises(OSError):
+                ctl._eco_off(cfg)
+        self.assertTrue(ctl.load_config()["active"])
+        self.assertEqual(ctl.load_snapshot()["powerProfile"], "balanced")
 
 
 if __name__ == "__main__":

@@ -21,6 +21,9 @@ class BoostTests(unittest.TestCase):
         p = patch.object(boost, "STATE", self.state)
         p.start()
         self.addCleanup(p.stop)
+        p = patch.object(boost, "available", return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
         p = patch.object(boost, "performance_degraded", return_value="")
         p.start()
         self.addCleanup(p.stop)
@@ -67,8 +70,47 @@ class BoostTests(unittest.TestCase):
             apply.assert_called_once_with(11000, 11000)
             self.assertFalse(self.state.exists())
 
-    def test_lap_detection_does_not_block_boost(self):
+    def test_lap_detection_blocks_boost(self):
         self.state.unlink()
         with patch.object(boost, "on_ac", return_value=True), patch.object(boost, "available", return_value=True), patch.object(boost, "profile", return_value="performance"), patch.object(boost, "performance_degraded", return_value="lap-detected"), patch.object(boost, "read_limits", side_effect=[(11000, 11000), (30000, 32000)]), patch.object(boost, "status", return_value=0), patch.object(boost, "apply", return_value=(True, "")) as apply:
-            self.assertEqual(boost.cmd_on(), 0)
+            self.assertEqual(boost.cmd_on(), 1)
+            apply.assert_not_called()
+
+    def test_unreadable_restriction_retains_recovery_state(self):
+        with patch.object(boost, "performance_degraded", return_value=None), patch.object(boost, "apply") as apply:
+            with self.assertRaises(RuntimeError):
+                boost.status()
+            apply.assert_not_called()
+            self.assertTrue(self.state.exists())
+
+    def test_partial_firmware_override_lowers_only_remaining_boost(self):
+        with patch.object(boost, "profile", return_value="performance"), patch.object(boost, "on_ac", return_value=True), \
+                patch.object(boost, "read_limits", side_effect=[(11000, 32000), (11000, 25000)]), \
+                patch.object(boost, "apply", return_value=(True, "")) as apply, patch.object(boost, "emit"):
+            boost.status()
+            apply.assert_called_once_with(11000, 25000)
+            self.assertFalse(self.state.exists())
+
+    def test_stock_reset_keeps_selected_mode_and_original_restore_limits(self):
+        for level, target in boost.LEVELS.items():
+            for reset in [(23000, 25000), (target[0], 25000), (23000, target[1])]:
+                snapshot = {"slow": 23000, "fast": 25000, "level": level}
+                self.state.write_text(json.dumps(snapshot))
+                with self.subTest(level=level, reset=reset), patch.object(boost, "profile", return_value="performance"), \
+                        patch.object(boost, "on_ac", return_value=True), patch.object(boost, "emit") as emit, \
+                        patch.object(boost, "read_limits", side_effect=[reset, target, target]), \
+                        patch.object(boost, "apply", return_value=(True, "")) as apply:
+                    boost.status()
+                    boost.status()
+                    apply.assert_called_once_with(*target)
+                    self.assertEqual(emit.call_args.args[0]["level"], level)
+                    self.assertEqual(json.loads(self.state.read_text()), snapshot)
+
+    def test_refused_refresh_stops_retrying(self):
+        with patch.object(boost, "profile", return_value="performance"), patch.object(boost, "on_ac", return_value=True), \
+                patch.object(boost, "read_limits", return_value=(23000, 25000)), patch.object(boost, "emit"), \
+                patch.object(boost, "apply", return_value=(False, "refused")) as apply:
+            boost.status()
+            boost.status()
             apply.assert_called_once_with(30000, 32000)
+            self.assertFalse(self.state.exists())

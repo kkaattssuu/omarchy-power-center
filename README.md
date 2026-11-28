@@ -27,9 +27,14 @@ Plugin ID: `osean.power-center` (kept stable for existing bar configuration).
 Actions are serialized; while a change runs, the latest subsequent click
 is queued. The background service checks boost validity every five seconds
 and reacts to charger events even when the panel is closed.
+If either limit returns to its saved Performance default while AC and unrestricted
+Performance are still active, the helper reapplies the selected boost and checks
+the result. A different firmware limit or a refused refresh ends the boost.
 
 The root-owned helper `/usr/local/bin/osean-cpu-boost` needs `ryzenadj`
-and `ryzen_smu`. The sudoers rules permit only `status`, `on`, `ai`, and
+and `ryzen_smu`. It checks the laptop model and CPU before enabling boost.
+Boost is blocked while firmware reports a restriction (including lap
+detection) or the restriction cannot be read. The sudoers rules permit only `status`, `on`, `ai`, and
 `off`. After changing `bin/cpu-boost`, install that source as root-owned
 mode 0755 at the helper path. Never grant sudo access to a user-writable
 plugin script. Boost state is temporary in `/run` and expires on reboot.

@@ -29,10 +29,7 @@ CONFIG_FILE    = STATE_DIR / "config.json"
 SNAPSHOT_FILE  = STATE_DIR / "snapshot.json"
 GLASS_CTL      = Path.home() / ".config/omarchy/plugins/lutfi.glass/bin/glass-ctl"
 POWER_SUPPLY   = Path("/sys/class/power_supply")
-BAT_NOW_CANDIDATES = [
-    "/sys/class/power_supply/BAT1/power_now",
-    "/sys/class/power_supply/BAT0/power_now",
-]
+BOOST_STATE = Path("/run/osean-cpu-boost.json")
 
 # ---------------------------------------------------------------------------
 # Default user configuration
@@ -105,7 +102,7 @@ def run(cmd: list[str]) -> str:
     """Run a command, return stdout; never raises — returns '' on failure."""
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-        return r.stdout.strip()
+        return r.stdout.strip() if r.returncode == 0 else ""
     except Exception:
         return ""
 
@@ -121,7 +118,7 @@ def hypr_get(option: str):
 
 def hypr_eval(lua: str):
     """Apply a Hyprland config change via eval (required for Lua-based hyprland.conf)."""
-    run(["hyprctl", "eval", lua])
+    subprocess.run(["hyprctl", "eval", lua], check=True, capture_output=True, timeout=5)
 
 
 def get_brightness_raw() -> int:
@@ -138,11 +135,12 @@ def get_brightness_max() -> int:
     try:
         return int(out.strip())
     except Exception:
-        return 65535
+        return -1
 
 
 def set_brightness_pct(pct: int):
-    run(["brightnessctl", "set", f"{max(5, min(100, pct))}%"])
+    subprocess.run(["brightnessctl", "set", f"{max(5, min(100, pct))}%"], check=True, timeout=5,
+                   stdout=subprocess.DEVNULL)
 
 
 def get_battery_info() -> dict:
@@ -152,17 +150,13 @@ def get_battery_info() -> dict:
 def compute_battery_telemetry() -> dict:
     """Compute battery telemetry grounded in REAL degraded capacity from sysfs."""
     bat_dir = None
-    for cand in ["BAT1", "BAT0", "BAT"]:
-        p = POWER_SUPPLY / cand
-        if p.exists() and (p / "present").exists() and (p / "present").read_text().strip() == "1":
-            bat_dir = p
-            break
-
-    if not bat_dir:
-        for p in POWER_SUPPLY.glob("BAT*"):
-            if (p / "present").exists() and (p / "present").read_text().strip() == "1":
+    for p in sorted(POWER_SUPPLY.glob("BAT*"), key=lambda path: (path.name != "BAT1", path.name)):
+        try:
+            if (p / "present").read_text().strip() == "1":
                 bat_dir = p
                 break
+        except OSError:
+            continue
 
     def read_int(name, default=0):
         if not bat_dir:
@@ -186,8 +180,8 @@ def compute_battery_telemetry() -> dict:
                 pass
         return default
 
-    status = read_str("status", "Discharging")
-    voltage_now = read_int("voltage_now", 11_190_000)   # uV
+    status = read_str("status", "Unknown")
+    voltage_now = read_int("voltage_now")               # uV
     charge_now = read_int("charge_now", 0)              # uAh (REAL remaining charge)
     charge_full = read_int("charge_full", 0)            # uAh (REAL degraded full capacity)
     charge_design = read_int("charge_full_design", 0)   # uAh (Factory design capacity)
@@ -198,21 +192,19 @@ def compute_battery_telemetry() -> dict:
     energy_design = read_int("energy_full_design", 0)   # uWh
     power_now = read_int("power_now", 0)                # uW
 
-    if charge_now > 0 and voltage_now > 0:
+    if charge_full > 0 and voltage_now > 0:
         energy_now_wh = (charge_now * voltage_now) / 1e12
         energy_full_wh = (charge_full * voltage_now) / 1e12
         energy_design_wh = (charge_design * voltage_now) / 1e12
-        watts = (current_now * voltage_now) / 1e12
-    elif energy_now > 0:
+    elif energy_full > 0:
         energy_now_wh = energy_now / 1e6
         energy_full_wh = energy_full / 1e6
         energy_design_wh = energy_design / 1e6
-        watts = power_now / 1e6
     else:
         energy_now_wh = 0.0
         energy_full_wh = 0.0
         energy_design_wh = 0.0
-        watts = 0.0
+    watts = abs(power_now) / 1e6 if power_now else abs(current_now) * voltage_now / 1e12
 
     # Percentage calculation based on REAL degraded capacity
     if charge_full > 0:
@@ -228,7 +220,7 @@ def compute_battery_telemetry() -> dict:
     elif energy_design_wh > 0:
         health_pct = round((energy_full_wh / energy_design_wh) * 100, 1)
     else:
-        health_pct = 100.0
+        health_pct = None
 
     # Time left calculation (Grounded in REAL remaining charge, not design!)
     time_str = ""
@@ -261,7 +253,7 @@ def compute_battery_telemetry() -> dict:
         time_str = "Full"
 
     # Fallback to omarchy-battery-status if sysfs calculation could not resolve
-    if not time_str:
+    if not time_str and status not in ("Not charging", "Full"):
         fb = get_battery_info()
         time_str = fb.get("time", "")
         if pct == 0:
@@ -284,44 +276,14 @@ def compute_battery_telemetry() -> dict:
 
 
 def is_ac_online() -> bool:
-    """Check /sys/class/power_supply for any Mains supply that is online."""
-    try:
-        for supply in POWER_SUPPLY.iterdir():
-            t = (supply / "type")
-            o = (supply / "online")
-            if t.exists() and o.exists():
-                if t.read_text().strip() == "Mains" and o.read_text().strip() == "1":
-                    return True
-    except Exception:
-        pass
-    return False
-
-
-def get_glass_state() -> dict:
-    """Read lutfi.glass current settings via glass-ctl get."""
-    if GLASS_CTL.exists():
-        out = run([str(GLASS_CTL), "get"])
+    """USB-C chargers may be reported as USB rather than Mains."""
+    for online in POWER_SUPPLY.glob("*/online"):
         try:
-            return json.loads(out)
-        except Exception:
-            pass
-    # Fallback: query Hyprland directly
-    blur_en = hypr_get("decoration:blur:enabled").get("bool", True)
-    active_op = hypr_get("decoration:active_opacity").get("float", 0.92)
-    inactive_op = hypr_get("decoration:inactive_opacity").get("float", 0.82)
-    passes = hypr_get("decoration:blur:passes").get("int", 3)
-    size = hypr_get("decoration:blur:size").get("int", 3)
-    return {
-        "blurEnabled": blur_en,
-        "activeOpacity": round(active_op, 2),
-        "inactiveOpacity": round(inactive_op, 2),
-        "blurPasses": passes,
-        "blurSize": size,
-        "barBlur": True,
-        "barColorMode": "theme",
-        "barColor": "",
-        "barGlassOpacity": 0.60,
-    }
+            if online.read_text().strip() == "1" and (online.parent / "type").read_text().strip() != "Battery":
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def restore_glass_state(snap: dict):
@@ -352,7 +314,7 @@ def restore_glass_state(snap: dict):
         bar_color or "",
         str(bar_opacity),
     ]
-    subprocess.run(cmd, capture_output=True)
+    subprocess.run(cmd, check=True, capture_output=True, timeout=10)
 
     # Restore animation state separately (glass-ctl doesn't manage this)
     anim_was_on = snap.get("animationsEnabled", True)
@@ -371,9 +333,8 @@ def notify(summary: str, body: str = "", icon: str = "battery"):
 # Core commands
 # ---------------------------------------------------------------------------
 
-def cmd_get():
+def cmd_get(include_telemetry=True):
     cfg = load_config()
-    telemetry = compute_battery_telemetry()
 
     out = {
         "active":              cfg.get("active", False),
@@ -385,8 +346,9 @@ def cmd_get():
         "adjust_brightness":   cfg.get("adjust_brightness", True),
         "target_brightness":   cfg.get("target_brightness", 35),
         "adjust_powerprofile": cfg.get("adjust_powerprofile", True),
-        "telemetry":           telemetry,
     }
+    if include_telemetry:
+        out["telemetry"] = compute_battery_telemetry()
     print(json.dumps(out))
 
 
@@ -408,8 +370,6 @@ def cmd_toggle(force: str | None = None):
         target = not currently_active
 
     if target == currently_active:
-        # Already in desired state; no-op but print current state
-        cmd_get()
         return
 
     if target:
@@ -419,25 +379,36 @@ def cmd_toggle(force: str | None = None):
 
 
 def _eco_on(cfg: dict):
-    run(["sudo", "-n", "/usr/local/bin/osean-cpu-boost", "off"])
+    if BOOST_STATE.exists():
+        subprocess.run(["sudo", "-n", "/usr/local/bin/osean-cpu-boost", "off"], check=True)
     # 1. Snapshot current visual state
-    glass = get_glass_state()
-    brightness_raw = get_brightness_raw()
-    brightness_max = get_brightness_max()
-    brightness_pct = round(brightness_raw / brightness_max * 100) if brightness_max > 0 else 100
-
-    # More reliable: query top-level animations enabled
-    anim_raw = hypr_get("animations:enabled")
-    anim_enabled = anim_raw.get("bool", True)
+    brightness_raw = get_brightness_raw() if cfg["adjust_brightness"] else -1
+    brightness_max = get_brightness_max() if brightness_raw >= 0 else -1
+    brightness_pct = round(brightness_raw / brightness_max * 100) if brightness_max > 0 and brightness_raw >= 0 else None
 
     snap = {
-        **glass,
-        "animationsEnabled": anim_enabled,
-        "brightnessPct": brightness_pct,
-        "brightnessRaw": brightness_raw,
+        "visual": {},
         "powerProfile": run(["powerprofilesctl", "get"]) if cfg.get("adjust_powerprofile", True) else "",
     }
+    for enabled, option, kind in (
+        ("adjust_blur", "decoration:blur:enabled", "bool"),
+        ("adjust_opacity", "decoration:active_opacity", "float"),
+        ("adjust_opacity", "decoration:inactive_opacity", "float"),
+        ("adjust_animations", "animations:enabled", "bool"),
+    ):
+        if cfg[enabled]:
+            value = hypr_get(option).get(kind)
+            if type(value) not in ((bool,) if kind == "bool" else (float, int)):
+                raise RuntimeError(f"Cannot snapshot {option}")
+            snap["visual"][option] = value
+    if cfg["adjust_powerprofile"] and snap["powerProfile"] not in ("performance", "balanced", "power-saver"):
+        raise RuntimeError("Cannot snapshot the current power profile")
+    if brightness_pct is not None and brightness_pct > cfg["target_brightness"]:
+        snap["brightnessRaw"] = brightness_raw
     save_snapshot(snap)
+    # Keep the recovery snapshot active even if a later desktop command fails.
+    cfg["active"] = True
+    save_config(cfg)
 
     # 2. Apply eco adjustments
     if cfg.get("adjust_blur", True):
@@ -450,52 +421,57 @@ def _eco_on(cfg: dict):
         hypr_eval("hl.config({ animations = { enabled = false } })")
 
 
-    if cfg.get("adjust_brightness", True):
+    if cfg.get("adjust_brightness", True) and brightness_pct is not None:
         target_pct = cfg.get("target_brightness", 35)
-        set_brightness_pct(target_pct)
+        if brightness_pct > target_pct:
+            set_brightness_pct(target_pct)
 
     if cfg.get("adjust_powerprofile", True):
-        run(["powerprofilesctl", "set", "power-saver"])
-
-    # 3. Persist active state
-    cfg["active"] = True
-    save_config(cfg)
+        subprocess.run(["powerprofilesctl", "set", "power-saver"], check=True, timeout=5)
 
     notify("Eco Mode ON", "Blur, animations, and brightness reduced to save battery.", "battery-caution")
-    cmd_get()
 
 
-def _eco_off(cfg: dict):
+def _eco_off(cfg: dict, ac_performance=False):
     snap = load_snapshot()
 
     # 1. Restore brightness
-    if cfg.get("adjust_brightness", True) and snap:
-        pct = snap.get("brightnessPct", 91)
-        set_brightness_pct(pct)
+    if "visual" in snap or cfg.get("adjust_brightness", True):
+        raw = snap.get("brightnessRaw")
+        if isinstance(raw, int) and raw >= 0:
+            subprocess.run(["brightnessctl", "set", str(raw)], check=True, timeout=5, stdout=subprocess.DEVNULL)
+        elif raw is None and isinstance(snap.get("brightnessPct"), int):
+            set_brightness_pct(snap["brightnessPct"])
 
     # 2. Restore glass/Hyprland state
-    if snap:
+    if "visual" in snap:
+        visual = snap["visual"]
+        for option in ("decoration:blur:enabled", "decoration:active_opacity", "decoration:inactive_opacity", "animations:enabled"):
+            if option not in visual:
+                continue
+            value = visual[option]
+            if type(value) not in (bool, int, float):
+                raise ValueError(f"Invalid snapshot value for {option}")
+            setting = json.dumps(value, allow_nan=False)
+            for key in reversed(option.split(":")):
+                setting = "{ " + key + " = " + setting + " }"
+            hypr_eval("hl.config(" + setting + ")")
+    elif snap:
         restore_glass_state(snap)
-    else:
-        # No snapshot — fallback: re-enable with safe defaults
-        hypr_eval("hl.config({ decoration = { blur = { enabled = true } } })")
-        hypr_eval("hl.config({ decoration = { active_opacity = 0.92, inactive_opacity = 0.82 } })")
-        hypr_eval("hl.config({ animations = { enabled = true } })")
 
 
     # 3. Restore power profile
-    if cfg.get("adjust_powerprofile", True):
-        profile = snap.get("powerProfile", "balanced")
-        if profile not in ("power-saver", "balanced", "performance"):
-            profile = "balanced"
-        run(["powerprofilesctl", "set", profile])
+    profile = snap.get("powerProfile")
+    if ac_performance:
+        subprocess.run(["omarchy-powerprofiles-set", "ac", "performance"], check=True, timeout=15)
+    elif profile in ("power-saver", "balanced", "performance"):
+        subprocess.run(["powerprofilesctl", "set", profile], check=True, timeout=5)
 
     # 4. Persist
     cfg["active"] = False
     save_config(cfg)
 
     notify("Eco Mode OFF", "Visual effects and power profile restored.", "battery-full")
-    cmd_get()
 
 
 def cmd_set_config(key: str, value: str):
@@ -507,7 +483,11 @@ def cmd_set_config(key: str, value: str):
     }
     int_keys = {"target_brightness"}
     if key in bool_keys:
+        if value.lower() not in ("true", "false", "1", "0", "yes", "no", "on", "off"):
+            sys.exit(f"Invalid boolean for {key}")
         cfg[key] = value.lower() in ("true", "1", "yes", "on")
+        if key == "auto_switch_battery" and cfg[key]:
+            cfg["_last_ac"] = None
     elif key in int_keys:
         try:
             cfg[key] = max(5, min(100, int(value)))
@@ -526,7 +506,9 @@ def cmd_poll():
     Called on AC changes and every 30s from EcoService.qml.
     Detects AC↔battery transitions and auto-triggers eco mode if configured.
     """
-    run(["sudo", "-n", "/usr/local/bin/osean-cpu-boost", "status"])
+    if BOOST_STATE.exists():
+        subprocess.run(["sudo", "-n", "/usr/local/bin/osean-cpu-boost", "status"],
+                       stdout=subprocess.DEVNULL)
     cfg = load_config()
     if not cfg.get("auto_switch_battery", False):
         # The background service does not consume telemetry; the panel uses get.
@@ -537,19 +519,14 @@ def cmd_poll():
 
     # Persist transition detection state
     if last_ac != ac_now:
-        cfg["_last_ac"] = ac_now
-        save_config(cfg)
-
         if not ac_now and not cfg.get("active", False):
             # Charger unplugged → enable eco
             _eco_on(cfg)
-            return
         elif ac_now and cfg.get("active", False):
             # Charger plugged in → disable eco
-            cfg_fresh = load_config()  # reload after potential _eco_on mutation
-            _eco_off(cfg_fresh)
-            run(["omarchy-powerprofiles-set", "ac", "performance"])
-            return
+            _eco_off(cfg, ac_performance=True)
+        cfg["_last_ac"] = ac_now
+        save_config(cfg)
 
 # ---------------------------------------------------------------------------
 # Entry point
@@ -563,14 +540,15 @@ if __name__ == "__main__":
     fcntl.flock(state_lock, fcntl.LOCK_EX)
     args = sys.argv[1:]
 
-    if not args or args[0] == "get":
-        cmd_get()
+    if not args or args == ["get"] or args == ["settings"]:
+        cmd_get(include_telemetry=args != ["settings"])
 
     elif args[0] == "toggle":
         force = args[1].lower() if len(args) > 1 else None
         if force not in (None, "on", "off"):
-            force = None
+            sys.exit("Expected toggle on or off")
         cmd_toggle(force)
+        cmd_get()
 
     elif args[0] == "set-config" and len(args) == 3:
         cmd_set_config(args[1], args[2])
@@ -590,11 +568,12 @@ if __name__ == "__main__":
             if mode in ("boost", "ai") and cfg.get("active"):
                 _eco_off(cfg)
             if mode in ("boost", "ai"):
-                run(["omarchy-powerprofiles-set", "ac", "performance"])
+                subprocess.run(["omarchy-powerprofiles-set", "ac", "performance"], check=True)
             result = subprocess.run(["sudo", "-n", "/usr/local/bin/osean-cpu-boost", {"boost": "on", "ai": "ai", "boost-off": "off"}[mode]])
             sys.exit(result.returncode)
         else:
-            run(["sudo", "-n", "/usr/local/bin/osean-cpu-boost", "off"])
+            if BOOST_STATE.exists():
+                subprocess.run(["sudo", "-n", "/usr/local/bin/osean-cpu-boost", "off"], check=True)
             if cfg.get("active"):
                 _eco_off(cfg)
             result = subprocess.run(["omarchy-powerprofiles-set", "ac" if is_ac_online() else "battery", mode])
