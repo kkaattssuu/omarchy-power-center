@@ -85,34 +85,55 @@ def performance_degraded():
 
 
 def available():
-    return SMU.exists() and os.path.exists(RYZENADJ) and os.access(RYZENADJ, os.X_OK)
+    if not SMU.exists() or not os.access(RYZENADJ, os.X_OK):
+        return False
+    try:
+        dmi = Path("/sys/class/dmi/id")
+        return ((dmi / "sys_vendor").read_text().strip() == "LENOVO"
+                and (dmi / "product_version").read_text().strip() == "ThinkPad T14 Gen 1"
+                and re.search(r"^model name\s*:\s*AMD Ryzen 7 PRO 4750U\b",
+                              Path("/proc/cpuinfo").read_text(), re.MULTILINE) is not None)
+    except OSError:
+        return False
 
 
 def on_ac():
-    return any(p.read_text().strip() == "1" for p in Path("/sys/class/power_supply").glob("*/online"))
+    for online in Path("/sys/class/power_supply").glob("*/online"):
+        try:
+            if online.read_text().strip() == "1" and (online.parent / "type").read_text().strip() != "Battery":
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def restore_limits():
     """Put back whatever limits were in place before 'on'. Returns True if it did."""
     if not STATE.exists():
         return False
-    if performance_degraded() not in ("", "lap-detected"):
-        # Do not write through an active or unreadable safety restriction.
-        STATE.unlink(missing_ok=True)
-        return True
+    if not available():
+        raise RuntimeError("Supported hardware unavailable; saved limits retained")
+    degraded = performance_degraded()
+    if degraded is None:
+        raise RuntimeError("Cannot verify firmware restrictions; restore will be retried")
     try:
         saved = json.loads(STATE.read_text())
         slow, fast = int(saved["slow"]), int(saved["fast"])
-    except Exception:
-        slow, fast = 23000, 25000
+        if min(slow, fast) <= 0:
+            raise ValueError("invalid limit")
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        raise RuntimeError("Invalid saved limits; refusing to guess restoration values") from error
     # A different profile owns its own limits; never overwrite those with
     # the saved performance limits after an external profile switch.
     current = read_limits()
-    if performance_degraded() == "lap-detected":
+    if degraded:
         if None in current:
             raise RuntimeError("Could not read power limits")
         slow, fast = min(slow, current[0]), min(fast, current[1])
-    if profile() == "performance" or current in LEVELS.values():
+    current_profile = profile()
+    if not current_profile or None in current:
+        raise RuntimeError("Cannot verify active limits; restore will be retried")
+    if current_profile == "performance" or current in LEVELS.values():
         ok, _ = apply(slow, fast)
         if not ok or read_limits() != (slow, fast):
             raise RuntimeError("Could not restore power limits")
@@ -125,26 +146,44 @@ def status(reason=""):
     # profile switch (or unplugging) means the firmware has moved on without
     # us. Restore rather than leave a raised limit behind a closed panel.
     degraded = performance_degraded()
-    if STATE.exists() and degraded and degraded != "lap-detected":
-        # Firmware is protecting the machine; never restore higher saved
-        # limits over it. Forget boost without writing anything to the SMU.
-        STATE.unlink(missing_ok=True)
-        reason = reason or "performance-degraded"
-    elif STATE.exists() and (profile() != "performance" or not on_ac()):
+    current_profile = profile()
+    if STATE.exists() and degraded is None:
+        raise RuntimeError("Cannot verify firmware restrictions; saved limits retained")
+    if STATE.exists() and (degraded or current_profile != "performance" or not on_ac()):
         restore_limits()
-        reason = reason or "profile-changed"
+        reason = reason or ("performance-degraded" if degraded else "profile-changed")
 
-    slow, fast = read_limits() if available() else (None, None)
+    supported = available()
+    slow, fast = read_limits() if supported else (None, None)
     level = saved_level() if STATE.exists() else ""
-    if STATE.exists() and slow is not None and (slow, fast) != LEVELS.get(level):
-        STATE.unlink(missing_ok=True)
-        level = ""
+    if STATE.exists() and None not in (slow, fast) and (slow, fast) != LEVELS.get(level):
+        saved = json.loads(STATE.read_text())
+        baseline = saved["slow"], saved["fast"]
+        target = LEVELS.get(level)
+        # Each register can independently revert to its stock Performance limit.
+        reset = target and slow in (baseline[0], target[0]) and fast in (baseline[1], target[1])
+        if reset and on_ac() and profile() == "performance" and performance_degraded() == "":
+            applied, _ = apply(*target)
+            slow, fast = read_limits()
+            if None in (slow, fast):
+                raise RuntimeError("Cannot verify refreshed boost; saved limits retained")
+            if applied and (slow, fast) == target:
+                reason = "boost-refreshed"
+        if (slow, fast) != target:
+            # An unfamiliar limit or refused refresh belongs to the firmware.
+            limited = min(slow, baseline[0]), min(fast, baseline[1])
+            if limited != (slow, fast):
+                if not apply(*limited)[0] or read_limits() != limited:
+                    raise RuntimeError("Could not clear partial boost")
+            STATE.unlink()
+            slow, fast = limited
+            reason = "firmware-override"
     enhanced = STATE.exists()
     return emit({
-        "available": available(),
+        "available": supported,
         "enhanced": enhanced,
         "level": level if enhanced else "",
-        "profile": profile(),
+        "profile": current_profile,
         "slow": slow,
         "fast": fast,
         "boost_slow": BOOST_SLOW,
@@ -171,7 +210,7 @@ def cmd_on(level="boost"):
     if profile() != "performance":
         status("requires-performance")
         return 1
-    if performance_degraded() not in ("", "lap-detected"):
+    if performance_degraded() != "":
         status("performance-degraded-or-unknown")
         return 1
     if level not in LEVELS:
@@ -179,15 +218,18 @@ def cmd_on(level="boost"):
     target = LEVELS[level]
     if STATE.exists():
         if saved_level() == level:
-            return status("already-on")
+            if read_limits() == target:
+                return status("already-on")
         restore_limits()
 
     slow, fast = read_limits()
-    if slow is None or fast is None:
+    if not slow or not fast:
         status("cannot-read-limits")
         return 1
 
-    STATE.write_text(json.dumps({"slow": slow, "fast": fast, "level": level}))
+    temporary = STATE.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"slow": slow, "fast": fast, "level": level}))
+    temporary.replace(STATE)
 
     ok, detail = apply(*target)
     if not ok:
@@ -211,9 +253,6 @@ def cmd_off():
 
 
 def main():
-    if os.geteuid() != 0:
-        return emit({"error": "must run as root"})
-
     action = sys.argv[1] if len(sys.argv) > 1 else "status"
     if action == "status":
         return status()
@@ -223,10 +262,14 @@ def main():
         return cmd_on("ai")
     if action == "off":
         return cmd_off()
-    return emit({"error": f"unknown action: {action}"})
+    emit({"error": f"unknown action: {action}"})
+    return 2
 
 
 if __name__ == "__main__":
+    if os.geteuid() != 0:
+        emit({"error": "must run as root"})
+        sys.exit(1)
     with open("/run/osean-cpu-boost.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
