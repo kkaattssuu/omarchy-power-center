@@ -49,6 +49,26 @@ function batteryFraction(device) {
   return device && device.isPresent ? Math.max(0, Math.min(1, device.percentage)) : 0
 }
 
+function batteryVoltagePath(displayDevice, devices) {
+  if (!displayDevice || !displayDevice.isPresent) return ""
+
+  // UPower's synthetic display device has no native path. Only use a
+  // physical pack when there is exactly one present system battery.
+  var path = displayDevice.nativePath
+  if (!path) {
+    var batteries = devices.filter(function(device) {
+      return device.isLaptopBattery && device.isPresent
+    })
+    if (batteries.length !== 1) return ""
+    path = batteries[0].nativePath
+  }
+
+  if (!path) return ""
+  if (path.startsWith("/sys/")) return path + "/voltage_now"
+  if (path.includes("/") || path === "." || path === "..") return ""
+  return "/sys/class/power_supply/" + path + "/voltage_now"
+}
+
 function chargeThresholdActive(device, onBattery, states) {
   var d = device || {}
   var s = states || {}
@@ -118,6 +138,7 @@ if (typeof module !== "undefined") {
     parseProfiles: parseProfiles,
     profileIcon: profileIcon,
     batteryFraction: batteryFraction,
+    batteryVoltagePath: batteryVoltagePath,
     chargeThresholdActive: chargeThresholdActive,
     batteryIcon: batteryIcon,
     modeLabel: modeLabel,

@@ -199,15 +199,10 @@ Panel {
     return Model.batteryFraction(d)
   }
 
-  // UPower and omarchy-battery-status report power but not voltage, so the
-  // panel reads the pack straight from sysfs (microvolts, as the kernel
-  // exposes it). The battery name shown by UPower picks the right pack.
+  // Read the pack voltage from sysfs (microvolts).
   property real batteryVolts: 0
-  readonly property string voltagePath: {
-    var d = UPower.displayDevice
-    var name = d && d.nativePath ? String(d.nativePath) : "BAT0"
-    return "/sys/class/power_supply/" + name + "/voltage_now"
-  }
+  readonly property string voltagePath: Model.batteryVoltagePath(UPower.displayDevice, UPower.devices.values)
+  onVoltagePathChanged: batteryVolts = 0
 
   readonly property bool charging: {
     var d = UPower.displayDevice
@@ -270,7 +265,7 @@ Panel {
     if (!batteryPresent) return
 
     if (!batteryProc.running) batteryProc.running = true
-    voltageFile.reload()
+    if (voltagePath) voltageFile.reload()
     if (!profilesProc.running) profilesProc.running = true
     if (!systemProc.running) systemProc.running = true
     if (!ecoProc.running) ecoProc.running = true
@@ -350,6 +345,7 @@ Panel {
   FileView {
     id: voltageFile
     path: root.voltagePath
+    preload: root.voltagePath !== ""
     printErrors: false
     onLoaded: {
       var micro = Number(String(text()).trim())
